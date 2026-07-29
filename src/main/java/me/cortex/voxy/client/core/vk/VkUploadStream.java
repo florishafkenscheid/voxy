@@ -25,6 +25,7 @@ public class VkUploadStream extends AbstractUploadStream {
     private final VkBuffer stagingBuffer;
     private final long stagingPtr;
     private final int alignment;
+    private final VkFrameCtx.RetireListenerRegistration retireListener;
 
     private final AllocationArena allocationArena = new AllocationArena();
     private final Deque<UploadFrame> frames = new ArrayDeque<>();
@@ -47,7 +48,7 @@ public class VkUploadStream extends AbstractUploadStream {
         // so this is usually a no-op.
         minAlign = Math.max(minAlign, ctx.vk().uniformBufferOffsetAlignment());
         this.alignment = (int) minAlign;
-        ctx.addRetireListener(this::retireUpTo);
+        this.retireListener = ctx.addRetireListener(this::retireUpTo);
     }
 
     /** VK handle of the staging buffer, for binding staged regions directly as SSBOs. */
@@ -156,6 +157,7 @@ public class VkUploadStream extends AbstractUploadStream {
     @Override
     public void free() {
         this.retireUpTo(Long.MAX_VALUE);
+        this.retireListener.close();
         this.stagingBuffer.free();
     }
 

@@ -24,6 +24,7 @@ public class VkDownloadStream extends AbstractDownloadStream {
     private final VkFrameCtx ctx;
     private final VkBuffer readbackBuffer;
     private final long readbackPtr;
+    private final VkFrameCtx.RetireListenerRegistration retireListener;
 
     private final AllocationArena allocationArena = new AllocationArena();
     private final Deque<DownloadFrame> frames = new ArrayDeque<>();
@@ -46,7 +47,8 @@ public class VkDownloadStream extends AbstractDownloadStream {
         this.readbackBuffer = new VkBuffer(ctx, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         this.readbackPtr = this.readbackBuffer.map();
         this.allocationArena.setLimit(size);
-        ctx.addRetireListener(this::retireUpTo);
+        this.retireListener = ctx.addRetireListener(
+                frame -> this.retireUpTo(frame, CompletionPolicy.DELIVER));
     }
 
     @Override
@@ -123,23 +125,36 @@ public class VkDownloadStream extends AbstractDownloadStream {
         // polling here too was redundant (3x/frame).
     }
 
-    private void retireUpTo(long retiredFrame) {
+    private void retireUpTo(long retiredFrame, CompletionPolicy policy) {
+        Throwable failure = null;
         while (!this.frames.isEmpty() && this.frames.peek().frameIdx <= retiredFrame) {
             var frame = this.frames.pop();
-            for (var data : frame.data) {
-                data.resultConsumer.consume(this.readbackPtr + data.downloadStreamOffset, data.size);
+            if (policy == CompletionPolicy.DELIVER) {
+                for (var data : frame.data) {
+                    try {
+                        data.resultConsumer.consume(this.readbackPtr + data.downloadStreamOffset, data.size);
+                    } catch (Throwable throwable) {
+                        failure = appendFailure(failure, throwable);
+                    }
+                }
             }
-            frame.allocations.forEach(this.allocationArena::free);
+            try {
+                frame.allocations.forEach(this.allocationArena::free);
+            } catch (Throwable throwable) {
+                failure = appendFailure(failure, throwable);
+            }
         }
+        rethrow(failure);
     }
 
     @Override
     public void waitDiscard() {
+        //Stop automatic delivery before waiting, then retire the now-completed
+        //frames explicitly without invoking their consumers.
+        this.tick();
+        this.retireListener.close();
         this.ctx.waitIdleRetireAll();
-        while (!this.frames.isEmpty()) {
-            var frame = this.frames.pop();
-            frame.allocations.forEach(this.allocationArena::free);
-        }
+        this.retireUpTo(Long.MAX_VALUE, CompletionPolicy.DISCARD);
     }
 
     @Override
@@ -154,7 +169,38 @@ public class VkDownloadStream extends AbstractDownloadStream {
 
     @Override
     public void free() {
+        this.retireListener.close();
+        if (!this.frames.isEmpty() || !this.thisFrameAllocations.isEmpty()
+                || !this.downloadList.isEmpty() || !this.thisFrameDownloadList.isEmpty()) {
+            throw new IllegalStateException("download stream freed with pending work");
+        }
         this.readbackBuffer.free();
+    }
+
+    private static Throwable appendFailure(Throwable current, Throwable next) {
+        if (current == null) {
+            return next;
+        }
+        current.addSuppressed(next);
+        return current;
+    }
+
+    private static void rethrow(Throwable throwable) {
+        if (throwable == null) {
+            return;
+        }
+        if (throwable instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        if (throwable instanceof Error error) {
+            throw error;
+        }
+        throw new IllegalStateException("download retirement failed", throwable);
+    }
+
+    private enum CompletionPolicy {
+        DELIVER,
+        DISCARD
     }
 
     private record DownloadFrame(long frameIdx, LongArrayList allocations, ArrayList<DownloadData> data) {}

@@ -13,6 +13,7 @@ import org.lwjgl.vulkan.VkSubmitInfo;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 
 import static me.cortex.voxy.client.core.vk.VkUtil.check;
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -42,6 +43,11 @@ public final class VkFrameCtx {
         void onFramesRetired(long retiredUpToInclusive);
     }
 
+    public interface RetireListenerRegistration extends AutoCloseable {
+        @Override
+        void close();
+    }
+
     private final VulkanContext ctx;
     private VkCommandBuffer frameCmd;      //MC's frame command buffer while inside the hook
     private VkCommandBuffer immediateCmd;  //one-shot fallback outside the hook
@@ -66,8 +72,22 @@ public final class VkFrameCtx {
         return this.ctx;
     }
 
-    public void addRetireListener(FrameRetireListener listener) {
+    public RetireListenerRegistration addRetireListener(FrameRetireListener listener) {
         this.retireListeners.add(listener);
+        return new RetireListenerRegistration() {
+            private boolean closed;
+
+            @Override
+            public void close() {
+                if (this.closed) {
+                    return;
+                }
+                if (!retireListeners.remove(listener)) {
+                    throw new IllegalStateException("frame retire listener is not registered");
+                }
+                this.closed = true;
+            }
+        };
     }
 
     /** Frame index currently being recorded; work recorded now completes when this frame retires. */
@@ -164,7 +184,7 @@ public final class VkFrameCtx {
     /** Hard sync: device idle, then retire EVERYTHING (shutdown / teardown). */
     public void waitIdleRetireAll() {
         this.flushImmediate();
-        vkDeviceWaitIdle(this.ctx.device);
+        check(vkDeviceWaitIdle(this.ctx.device), "vkDeviceWaitIdle");
         while (!this.inFlight.isEmpty()) {
             vkDestroyEvent(this.ctx.device, this.inFlight.pop().event, null);
         }
@@ -175,8 +195,13 @@ public final class VkFrameCtx {
     }
 
     private void runRetirement() {
-        for (var l : this.retireListeners) {
-            l.onFramesRetired(this.retiredCounter);
+        Throwable failure = null;
+        for (var l : List.copyOf(this.retireListeners)) {
+            try {
+                l.onFramesRetired(this.retiredCounter);
+            } catch (Throwable throwable) {
+                failure = appendFailure(failure, throwable);
+            }
         }
         this.pendingDestroys.removeIf(d -> {
             if (d.frameIdx <= this.retiredCounter) {
@@ -188,6 +213,7 @@ public final class VkFrameCtx {
             }
             return false;
         });
+        rethrow(failure);
     }
 
     private long obtainEvent() {
@@ -260,5 +286,29 @@ public final class VkFrameCtx {
         if (!this.pendingDestroys.isEmpty()) {
             Logger.warn("VkFrameCtx freed with " + this.pendingDestroys.size() + " pending destroys remaining");
         }
+        if (!this.retireListeners.isEmpty()) {
+            throw new IllegalStateException("VkFrameCtx freed with registered retire listeners");
+        }
+    }
+
+    private static Throwable appendFailure(Throwable current, Throwable next) {
+        if (current == null) {
+            return next;
+        }
+        current.addSuppressed(next);
+        return current;
+    }
+
+    private static void rethrow(Throwable throwable) {
+        if (throwable == null) {
+            return;
+        }
+        if (throwable instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        if (throwable instanceof Error error) {
+            throw error;
+        }
+        throw new IllegalStateException("frame retirement failed", throwable);
     }
 }
