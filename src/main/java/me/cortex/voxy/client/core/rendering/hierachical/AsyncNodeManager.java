@@ -64,8 +64,17 @@ public class AsyncNodeManager {
     private final Thread thread;
     public final int maxNodeCount;
     private final long geometryCapacity;
-    private volatile boolean running = true;
+    private final Object lifecycleLock = new Object();
+    private volatile Lifecycle lifecycle = Lifecycle.NEW;
     private volatile Throwable uncaughtException;
+
+    private enum Lifecycle {
+        NEW,
+        RUNNING,
+        CLOSING,
+        CLOSED,
+        FAILED
+    }
 
     private final NodeManager manager;
     private final BasicAsyncGeometryManager geometryManager;
@@ -100,7 +109,7 @@ public class AsyncNodeManager {
 
         this.thread = new Thread(()->{
             try {
-                while (this.running) {
+                while (this.lifecycle == Lifecycle.RUNNING) {
                     this.run();
                 }
             } catch (Exception e) {
@@ -113,7 +122,11 @@ public class AsyncNodeManager {
                 e = new RuntimeException("null throwable");
             }
             this.uncaughtException = e;
-            this.running = false;
+            synchronized (this.lifecycleLock) {
+                if (this.lifecycle != Lifecycle.CLOSING && this.lifecycle != Lifecycle.CLOSED) {
+                    this.lifecycle = Lifecycle.FAILED;
+                }
+            }
         });
         this.thread.setName("Async Node Manager");
 
@@ -185,7 +198,7 @@ public class AsyncNodeManager {
         if (this.workCounter.get() <= 0) {
             //TODO: here, instead of parking, we can do more work on other sub-tasks such as filtering the mesh build queue
             LockSupport.park();
-            if (this.workCounter.get() <= 0 || !this.running) {//No work
+            if (this.workCounter.get() <= 0 || this.lifecycle != Lifecycle.RUNNING) {//No work
                 return;
             }
             //This is a funny thing, wait a bit, this allows for better batching, but this thread is independent of everything else so waiting a bit should be mostly ok
@@ -196,7 +209,7 @@ public class AsyncNodeManager {
             }
         }
 
-        if (!this.running) {
+        if (this.lifecycle != Lifecycle.RUNNING) {
             return;
         }
 
@@ -370,7 +383,7 @@ public class AsyncNodeManager {
         //TODO: also note! this can be done for the processing of rendered out block models!!
         // (it might be able to also be put in this thread, maybe? but is proabably worth putting in own thread for latency reasons)
         if (this.needsWaitForSync) {
-            while (RESULT_HANDLE.get(this) != null && this.running) {
+            while (RESULT_HANDLE.get(this) != null && this.lifecycle == Lifecycle.RUNNING) {
                 try {
                     Thread.sleep(10);
                 } catch (InterruptedException e) {
@@ -600,99 +613,134 @@ public class AsyncNodeManager {
     private final LongOpenHashSet tlnAdd = new LongOpenHashSet();
     private final LongOpenHashSet tlnRem = new LongOpenHashSet();
 
-    private void addWork() {
-        if (!this.running) {
-            if (this.uncaughtException != null) {
-                throw new RuntimeException(this.uncaughtException);//Propagate internal exception
-            }
-            throw new IllegalStateException("Not running");
-        }
+    private void signalWork() {
         if (this.workCounter.getAndIncrement() == 0) {
             LockSupport.unpark(this.thread);
         }
     }
 
     public void submitRequestBatch(MemoryBuffer batch) {//Only called from render thread
-        this.requestBatchQueue.add(batch);
-        this.addWork();
+        synchronized (this.lifecycleLock) {
+            if (this.lifecycle != Lifecycle.RUNNING) {
+                batch.free();
+                this.throwIfFailed();
+                return;
+            }
+            this.requestBatchQueue.add(batch);
+            this.signalWork();
+        }
     }
 
     private void submitChildChange(WorldSection section) {
-        if (!this.running) {
-            return;
+        synchronized (this.lifecycleLock) {
+            if (this.lifecycle != Lifecycle.RUNNING) {
+                this.throwIfFailed();
+                return;
+            }
+            section.acquire();//We must acquire the section before putting in the queue
+            this.childUpdateQueue.add(section);
+            this.signalWork();
         }
-        section.acquire();//We must acquire the section before putting in the queue
-        this.childUpdateQueue.add(section);
-        this.addWork();
     }
 
     private void submitGeometryResult(BuiltSection geometry) {
-        if (!this.running) {
-            geometry.free();
-            return;
+        synchronized (this.lifecycleLock) {
+            if (this.lifecycle != Lifecycle.RUNNING) {
+                geometry.free();
+                this.throwIfFailed();
+                return;
+            }
+            this.geometryUpdateQueue.add(geometry);
+            this.signalWork();
         }
-        this.geometryUpdateQueue.add(geometry);
-        this.addWork();
     }
 
     public void submitRemoveBatch(MemoryBuffer batch) {//Only called from render thread
-        this.removeBatchQueue.add(batch);
-        this.addWork();
+        synchronized (this.lifecycleLock) {
+            if (this.lifecycle != Lifecycle.RUNNING) {
+                batch.free();
+                this.throwIfFailed();
+                return;
+            }
+            this.removeBatchQueue.add(batch);
+            this.signalWork();
+        }
     }
 
     public void addTopLevel(long section) {//Only called from render thread
-        if (!this.running) throw new IllegalStateException("Not running");
-        long stamp = this.tlnLock.writeLock();
-        int state = 0;
-        if (!this.tlnRem.remove(section)) {
-            state += this.tlnAdd.add(section)?1:0;
-        } else {
-            state -= 1;
-        }
-        if (state != 0) {
-            if (this.workCounter.getAndAdd(state) == 0) {
-                LockSupport.unpark(this.thread);
+        synchronized (this.lifecycleLock) {
+            this.ensureRunning();
+            long stamp = this.tlnLock.writeLock();
+            try {
+                int state = 0;
+                if (!this.tlnRem.remove(section)) {
+                    state += this.tlnAdd.add(section)?1:0;
+                } else {
+                    state -= 1;
+                }
+                if (state != 0 && this.workCounter.getAndAdd(state) == 0) {
+                    LockSupport.unpark(this.thread);
+                }
+            } finally {
+                this.tlnLock.unlockWrite(stamp);
             }
         }
-        this.tlnLock.unlockWrite(stamp);
     }
 
     public void removeTopLevel(long section) {//Only called from render thread
-        if (!this.running) throw new IllegalStateException("Not running");
-        long stamp = this.tlnLock.writeLock();
-        int state = 0;
-        if (!this.tlnAdd.remove(section)) {
-            state += this.tlnRem.add(section)?1:0;
-        } else {
-            state -= 1;
-        }
-        if (state != 0) {
-            if (this.workCounter.getAndAdd(state) == 0) {
-                LockSupport.unpark(this.thread);
+        synchronized (this.lifecycleLock) {
+            this.ensureRunning();
+            long stamp = this.tlnLock.writeLock();
+            try {
+                int state = 0;
+                if (!this.tlnAdd.remove(section)) {
+                    state += this.tlnRem.add(section)?1:0;
+                } else {
+                    state -= 1;
+                }
+                if (state != 0 && this.workCounter.getAndAdd(state) == 0) {
+                    LockSupport.unpark(this.thread);
+                }
+            } finally {
+                this.tlnLock.unlockWrite(stamp);
             }
         }
-        this.tlnLock.unlockWrite(stamp);
     }
 
     //==================================================================================================================
 
     public void start() {
-        this.thread.start();
+        synchronized (this.lifecycleLock) {
+            if (this.lifecycle != Lifecycle.NEW) {
+                throw new IllegalStateException("node manager cannot start from " + this.lifecycle);
+            }
+            this.lifecycle = Lifecycle.RUNNING;
+            try {
+                this.thread.start();
+            } catch (RuntimeException | Error throwable) {
+                this.uncaughtException = throwable;
+                this.lifecycle = Lifecycle.FAILED;
+                throw throwable;
+            }
+        }
     }
 
     public void stop() {
-        if (!this.running) {
-            throw new IllegalStateException();
+        synchronized (this.lifecycleLock) {
+            if (this.lifecycle == Lifecycle.CLOSED || this.lifecycle == Lifecycle.CLOSING) {
+                return;
+            }
+            this.lifecycle = Lifecycle.CLOSING;
         }
-        this.running = false;
         LockSupport.unpark(this.thread);
-        try {
-            while (this.thread.isAlive()) {
+        boolean interrupted = false;
+        while (this.thread.isAlive()) {
+            try {
                 LockSupport.unpark(this.thread);
                 this.thread.join(1000);
+            } catch (InterruptedException e) {
+                interrupted = true;
             }
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
         }
 
         while (true) {
@@ -739,6 +787,28 @@ public class AsyncNodeManager {
 
         this.gpuOps.free();
         this.geometryCache.free();
+
+        synchronized (this.lifecycleLock) {
+            this.lifecycle = Lifecycle.CLOSED;
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while stopping node manager");
+        }
+    }
+
+    private void ensureRunning() {
+        if (this.lifecycle == Lifecycle.RUNNING) {
+            return;
+        }
+        this.throwIfFailed();
+        throw new IllegalStateException("node manager is " + this.lifecycle);
+    }
+
+    private void throwIfFailed() {
+        if (this.lifecycle == Lifecycle.FAILED) {
+            throw new IllegalStateException("node manager worker failed", this.uncaughtException);
+        }
     }
 
     public void addDebug(List<String> debug) {
