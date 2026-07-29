@@ -59,9 +59,15 @@ public class VkRenderCore {
     private final VkSSAO ssao;
     private final VkBoundRenderer boundRenderer;
     private final StreamedBoundStore visibleSectionStream;
-    private boolean shutDown = false;
+    private Lifecycle lifecycle = Lifecycle.RUNNING;
     private final RenderDistanceTracker renderDistanceTracker;
     private final ViewportSelector<VkViewport> viewportSelector;
+
+    private enum Lifecycle {
+        RUNNING,
+        CLOSING,
+        CLOSED
+    }
 
     private record Components(
             WorldEngine world,
@@ -246,6 +252,9 @@ public class VkRenderCore {
     // the LODs bounce relative to vanilla terrain while walking.
     public void renderFrame(RenderTarget target, MinecraftVkHostAdapter adapter, ChunkRenderMatrices matrices,
                             double camX, double camY, double camZ) {
+        if (this.lifecycle != Lifecycle.RUNNING) {
+            return;
+        }
         var frameCmd = adapter.frameCommandBuffer();
         if (frameCmd == null) {
             Logger.warn("Voxy VK: no frame command buffer at hook point, skipping frame");
@@ -342,27 +351,14 @@ public class VkRenderCore {
     }
 
     public void shutdown() {
-        if (this.shutDown) {
-            //Idempotent: a second teardown would double-free / re-idle the device
+        if (this.lifecycle != Lifecycle.RUNNING) {
             return;
         }
-        this.shutDown = true;
+        this.lifecycle = Lifecycle.CLOSING;
         Logger.info("Shutting down Voxy pure-Vulkan render core");
 
-        //CPU-only stop first: detach world callbacks and join the node/gen worker
-        // threads (both produce CPU data only — GPU upload happens on the render
-        // thread), so nothing can enqueue more work while we tear down. The model
-        // bakery is NOT stopped here — its shutdown() frees GPU resources
-        // (VkModelStore), so it must run AFTER the device is idle.
-        try {
-            this.worldIn.setDirtyCallback(null);
-            this.worldIn.getMapper().setBiomeCallback(null);
-            this.worldIn.getMapper().setStateCallback(null);
-            this.nodeManager.stop();
-            this.renderGen.shutdown();
-        } catch (Exception e) {
-            Logger.error("Error stopping VK render core CPU services", e);
-        }
+        var shutdown = new ShutdownSequence();
+        shutdown.run("detach world callbacks", () -> detachWorldCallbacks(this.worldIn));
 
         //Only touch the GPU if MC's adopted device is still alive. On full game
         // exit MC's VulkanDevice.close() (which clears the host) can run before
@@ -372,40 +368,75 @@ public class VkRenderCore {
         // them is strictly safer than a native crash.
         boolean deviceAlive = MinecraftVkHost.get() != null;
         if (deviceAlive) {
-            try {
-                //Idle the device BEFORE destroying anything, so no destroy races
-                // GPU work still referencing these objects
+            //Download retirement can submit its final request batch back to
+            //AsyncNodeManager. Drain it while that manager is still alive.
+            shutdown.run("drain pending GPU callbacks", () -> {
                 this.frameCtx.waitIdleRetireAll();
-                //modelService.shutdown() joins the (CPU) baking thread and frees
-                // the VkModelStore exactly once. It OWNS the store's lifetime —
-                // VkRenderCore must not free modelStore itself (double
-                // vkDestroySampler, observed NVIDIA SIGSEGV on world unload).
-                this.modelService.shutdown();
-                this.boundRenderer.free();
-                this.visibleSectionStream.free();
-                this.traversal.free();
-                this.nodeCleaner.free();
-                this.geometryData.free();
-                this.terrainRenderer.free();
-                this.ssao.free();
-                this.compositor.free();
-                this.viewportSelector.free();
                 this.downloadStream.flushWaitClear();
-                this.uploadStream.free();
-                this.downloadStream.free();
-                this.frameCtx.free();
-            } catch (Exception e) {
-                Logger.error("Error shutting down VK render core GPU resources", e);
-            }
+            });
+        }
+
+        shutdown.run("stop node manager", this.nodeManager::stop);
+        shutdown.run("stop render generation service", this.renderGen::shutdown);
+        //Always stop the CPU thread, even when Minecraft has already destroyed
+        //the Vulkan device and its model store can no longer be released safely.
+        shutdown.run("stop model bakery", this.modelService::stopProcessing);
+
+        if (deviceAlive) {
+            //The manager may have submitted final GPU work while stopping. Idle
+            //it without invoking callbacks whose CPU consumers no longer exist.
+            shutdown.run("discard final GPU callbacks", this.downloadStream::waitDiscard);
+
+            //Release dependants before the buffers and services they reference.
+            shutdown.run("free viewports", this.viewportSelector::free);
+            shutdown.run("free bound renderer", this.boundRenderer::free);
+            shutdown.run("free visible section stream", this.visibleSectionStream::free);
+            shutdown.run("free SSAO renderer", this.ssao::free);
+            shutdown.run("free compositor", this.compositor::free);
+            shutdown.run("free terrain renderer", this.terrainRenderer::free);
+            shutdown.run("free traversal", this.traversal::free);
+            shutdown.run("free node cleaner", this.nodeCleaner::free);
+            shutdown.run("free geometry data", this.geometryData::free);
+            //ModelBakerySubsystem owns VkModelStore and releases it exactly once.
+            shutdown.run("free model bakery resources", this.modelService::shutdown);
+
+            shutdown.run("uninstall backend services", this.backendRegistration::close);
+            shutdown.run("free upload stream", this.uploadStream::free);
+            shutdown.run("free download stream", this.downloadStream::free);
+            shutdown.run("free frame context", this.frameCtx::free);
         } else {
             Logger.warn("Voxy VK: Minecraft's Vulkan device is already gone at shutdown; "
                     + "skipping GPU teardown to avoid destroying objects on a dead device");
+            shutdown.run("uninstall backend services", this.backendRegistration::close);
         }
 
-        this.backendRegistration.close();
-
-        this.worldIn.releaseRef();
+        shutdown.run("release world", this.worldIn::releaseRef);
+        this.lifecycle = Lifecycle.CLOSED;
+        shutdown.report();
         Logger.info("VK render core shutdown completed");
+    }
+
+    private static final class ShutdownSequence {
+        private Throwable failure;
+
+        private void run(String operation, RollbackScope.Cleanup cleanup) {
+            try {
+                cleanup.run();
+            } catch (Throwable throwable) {
+                var wrapped = new IllegalStateException("failed to " + operation, throwable);
+                if (this.failure == null) {
+                    this.failure = wrapped;
+                } else {
+                    this.failure.addSuppressed(wrapped);
+                }
+            }
+        }
+
+        private void report() {
+            if (this.failure != null) {
+                Logger.error("Voxy Vulkan shutdown completed with errors", this.failure);
+            }
+        }
     }
 
     public StreamedBoundStore getVisibleSectionStream() {

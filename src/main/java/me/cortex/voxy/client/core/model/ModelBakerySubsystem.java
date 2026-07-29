@@ -20,6 +20,15 @@ public class ModelBakerySubsystem {
     private final Thread processingThread;
     private volatile boolean isRunning = true;
     private volatile Throwable processingThreadException;
+    private final Object shutdownLock = new Object();
+    private ShutdownState shutdownState = ShutdownState.RUNNING;
+
+    private enum ShutdownState {
+        RUNNING,
+        STOPPING,
+        STOPPED,
+        FREED
+    }
     public ModelBakerySubsystem(Mapper mapper) {
         this(mapper, new ModelStore());
     }
@@ -52,16 +61,72 @@ public class ModelBakerySubsystem {
     }
 
     public void shutdown() {
-        this.isRunning = false;
-        LockSupport.unpark(this.processingThread);
-        try {
-            this.processingThread.join();
-        } catch (InterruptedException e) {
-            throw new RuntimeException(e);
+        this.stopProcessing();
+        synchronized (this.shutdownLock) {
+            if (this.shutdownState == ShutdownState.FREED) {
+                return;
+            }
+            if (this.shutdownState != ShutdownState.STOPPED) {
+                throw new IllegalStateException("model bakery is " + this.shutdownState);
+            }
+            this.shutdownState = ShutdownState.FREED;
         }
 
-        this.factory.free();
-        this.storage.free();
+        Throwable failure = null;
+        try {
+            this.factory.free();
+        } catch (Throwable throwable) {
+            failure = throwable;
+        }
+        try {
+            this.storage.free();
+        } catch (Throwable throwable) {
+            if (failure == null) {
+                failure = throwable;
+            } else {
+                failure.addSuppressed(throwable);
+            }
+        }
+        if (failure instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure != null) {
+            throw new IllegalStateException("model bakery cleanup failed", failure);
+        }
+    }
+
+    public void stopProcessing() {
+        synchronized (this.shutdownLock) {
+            if (this.shutdownState == ShutdownState.STOPPED
+                    || this.shutdownState == ShutdownState.FREED) {
+                return;
+            }
+            this.shutdownState = ShutdownState.STOPPING;
+        }
+
+        this.isRunning = false;
+        LockSupport.unpark(this.processingThread);
+        boolean interrupted = false;
+        while (this.processingThread.isAlive()) {
+            try {
+                this.processingThread.join();
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+
+        synchronized (this.shutdownLock) {
+            if (this.shutdownState != ShutdownState.FREED) {
+                this.shutdownState = ShutdownState.STOPPED;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted while stopping model bakery");
+        }
     }
 
     //This is on this side only and done like this as only worker threads call this code
